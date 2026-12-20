@@ -288,20 +288,17 @@ android {
             // false for play (which uses the src/play no-op stub).
             // (MainUI-Android build: off, MainUI updates it from MainUI-Android's releases.)
             buildConfigField("boolean", "IN_APP_UPDATER", "false")
-            // LSFG frame generation. Github flavor only, for two independent reasons: the
-            // upstream project's consumer app is licensed "No Play Store", and the feature
-            // only works when the user supplies their own Lossless.dll, which is not a shape
-            // Play distribution should carry. The NATIVE side is gated here rather than in
-            // Kotlin so a play build never even fetches the library.
-            buildConfigField("boolean", "LSFG", "true")
+            // LSFG frame generation is in both flavours. Its code comes from Eden and lsfg-vk
+            // (GPL-3.0-or-later) and DXVK (zlib); nothing from a "No Play Store" app. It runs only
+            // on the Lossless.dll the user imports from their own copy, so nothing of Lossless
+            // Scaling ships, and nothing executable is downloaded.
             externalNativeBuild { cmake { arguments += "-DARMSX2_ENABLE_LSFG=ON" } }
         }
         create("play") {
             dimension = "store"
             buildConfigField("boolean", "STORAGE_ALL_FILES", "false")
             buildConfigField("boolean", "IN_APP_UPDATER", "false")
-            buildConfigField("boolean", "LSFG", "false")
-            externalNativeBuild { cmake { arguments += "-DARMSX2_ENABLE_LSFG=OFF" } }
+            externalNativeBuild { cmake { arguments += "-DARMSX2_ENABLE_LSFG=ON" } }
         }
     }
     // Merge the generated bin/resources tree in as a second assets root. Passing
