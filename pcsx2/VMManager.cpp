@@ -237,6 +237,15 @@ static bool s_cpu_implementation_changed = false;
 static bool s_cpu_providers_initialized = false;
 static Threading::ThreadHandle s_vm_thread_handle;
 
+namespace
+{
+	// Only the CPU thread touches this queue, including when it pumps host events at vsync.
+	bool s_inside_execution = false;
+	std::atomic<void (*)()> s_interrupt_execution{nullptr};
+	std::atomic_bool s_boundary_requested{false};
+	std::vector<std::function<void()>> s_after_execution;
+}
+
 static bool ArePatchesDisabledByEmulationOnlyMode()
 {
 	return s_emulation_only_mode.load(std::memory_order_acquire) &&
@@ -723,13 +732,13 @@ void VMManager::SetState(VMState state)
 bool VMManager::HasValidVM()
 {
 	const VMState state = s_state.load(std::memory_order_acquire);
-	return (state >= VMState::Running && state <= VMState::Resetting);
+	return (state == VMState::Running || state == VMState::Paused);
 }
 
 bool VMManager::HasValidOrInitializingVM()
 {
 	const VMState state = s_state.load(std::memory_order_acquire);
-	return (state >= VMState::Initializing && state <= VMState::Resetting);
+	return (state >= VMState::Initializing && state <= VMState::Paused);
 }
 
 std::string VMManager::GetArcadeGameDataDirectory()
@@ -815,6 +824,13 @@ bool VMManager::Internal::IsOnCPUThread()
 
 	return owner == std::this_thread::get_id();
 }
+
+#ifdef PCSX2_RECOMPILER_TESTS
+void VMManager::Internal::SetCPUThreadForTests(bool registered)
+{
+	s_cpu_thread_id.store(registered ? std::this_thread::get_id() : std::thread::id(), std::memory_order_release);
+}
+#endif
 
 // EnableVUAot in the global settings (the base layer, whatever a game's settings say).
 static bool GetGlobalVuAot()
@@ -1264,6 +1280,11 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 {
 	SettingsLoadWrapper slw(si);
 	EmuConfig.LoadSave(slw);
+	if (!HasValidVM() || EmuConfig.TextureDumpingChoice == EmuConfig.GS.DumpReplaceableTextures)
+		EmuConfig.TextureDumpingChoice.reset();
+	else if (EmuConfig.TextureDumpingChoice.has_value())
+		EmuConfig.GS.DumpReplaceableTextures = *EmuConfig.TextureDumpingChoice;
+	UpdateCurrentAspectRatio();
 #if defined(__ANDROID__)
 	// Both full settings loads and ELF changes resolve the two INI layers here.
 	FileMcd_ValidateSlots(EmuConfig, EmuFolders::MemoryCards, s_disc_serial);
@@ -1617,6 +1638,21 @@ void VMManager::ApplyDynamicPacing()
 		GSPace::OnSettingsChanged();
 }
 
+bool VMManager::ToggleTextureDumping()
+{
+	pxAssert(Internal::IsOnCPUThread());
+	if (!HasValidVM())
+		return false;
+
+	const bool dumping = !EmuConfig.GS.DumpReplaceableTextures;
+	EmuConfig.GS.DumpReplaceableTextures = dumping;
+	// A second press is back at the stored choice.
+	EmuConfig.TextureDumpingChoice = EmuConfig.TextureDumpingChoice.has_value() ? std::nullopt : std::optional<bool>(dumping);
+	if (MTGS::IsOpen())
+		MTGS::ApplySettings();
+	return dumping;
+}
+
 bool VMManager::ReloadGameSettings()
 {
 	if (!UpdateGameSettingsLayer())
@@ -1639,6 +1675,19 @@ std::string VMManager::GetGameSettingsPath(const std::string_view game_serial, u
 	return game_serial.empty() ?
 	           Path::Combine(EmuFolders::GameSettings, fmt::format("{:08X}.ini", game_crc)) :
 	           Path::Combine(EmuFolders::GameSettings, fmt::format("{}_{:08X}.ini", sanitized_serial, game_crc));
+}
+
+std::string VMManager::FindGameSettingsPath(const std::string_view game_serial, u32 game_crc)
+{
+	std::string path(GetGameSettingsPath(game_serial, game_crc));
+	// Every arcade game has CRC 0, so 00000000.ini is not the file of any one game.
+	if (game_crc != 0 && !FileSystem::FileExists(path.c_str()))
+	{
+		std::string legacy(GetGameSettingsPath({}, game_crc));
+		if (FileSystem::FileExists(legacy.c_str()))
+			return legacy;
+	}
+	return path;
 }
 
 std::string VMManager::GetDiscOverrideFromGameSettings(const std::string& elf_path)
@@ -1717,10 +1766,7 @@ void VMManager::Internal::UpdateEmuFolders()
 
 		if (EmuFolders::Textures != old_textures_directory)
 		{
-			MTGS::RunOnGSThread([]() {
-				if (VMManager::HasValidVM())
-					GSTextureReplacements::ReloadReplacementMap();
-			});
+			MTGS::RunOnGSThread(&GSTextureReplacements::ReloadPack);
 		}
 	}
 }
@@ -1814,17 +1860,11 @@ bool VMManager::UpdateGameSettingsLayer()
 	if (s_disc_crc != 0 || (Arcade::IsActive() && !s_disc_serial.empty()))
 	{
 		const std::string serial = GetSerialForGameSettings();
-		std::string filename(GetGameSettingsPath(serial, s_disc_crc));
 #if defined(__ANDROID__)
 		if (g_android_before_game_settings_load)
-			g_android_before_game_settings_load(serial, filename);
+			g_android_before_game_settings_load(serial, GetGameSettingsPath(serial, s_disc_crc));
 #endif
-		if (!FileSystem::FileExists(filename.c_str()) && !Arcade::IsActive())
-		{
-			// try the legacy format (crc.ini)
-			filename = GetGameSettingsPath({}, s_disc_crc);
-		}
-
+		std::string filename(FindGameSettingsPath(serial, s_disc_crc));
 		if (FileSystem::FileExists(filename.c_str()))
 		{
 			Console.WriteLn("Loading game settings from '%s'...", filename.c_str());
@@ -2664,7 +2704,8 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		}
 	}
 
-	if (!cdvdLock(error))
+	// Another image may be being read in the background, for the achievements of the library for instance.
+	if (!cdvdLock(error, CDVD_LOCK_WAIT))
 		return VMBootResult::StartupFailure;
 
 	ScopedGuard unlock_cdvd = &cdvdUnlock;
@@ -3129,6 +3170,8 @@ void VMManager::Shutdown(bool save_resume_state)
 	UpdateInhibitScreensaver(false);
 	Host::OnVMDestroyed();
 
+	StopFMV();
+
 	// clear out any potentially-incorrect settings from the last game
 	LoadSettings();
 	UpdateLimiterGraphics(false);
@@ -3159,14 +3202,16 @@ void VMManager::Reset()
 #endif
 	pxAssert(HasValidVM());
 
-	// If we're running, we're probably going to be executing this at event test time,
-	// at vsync, which happens in the middle of event handling. Resetting everything
-	// immediately here is a bad idea (tm), in fact, it breaks some games (e.g. TC:NYC).
-	// So, instead, we tell the rec to exit execution, _then_ reset. Paused is fine here,
-	// since the rec won't be running, so it's safe to immediately reset there.
-	if (s_state.load(std::memory_order_acquire) == VMState::Running)
+	// Inside Execute() this is called from the event test, at vsync, which is in the middle of
+	// event handling. Resetting everything there breaks some games (e.g. TC:NYC). So tell the
+	// CPU to leave its execution, and reset once it has. A stop asked for meanwhile wins.
+	if (s_inside_execution)
 	{
-		s_state.store(VMState::Resetting, std::memory_order_release);
+		s_after_execution.push_back([]() {
+			if (HasValidVM())
+				Reset();
+		});
+		Cpu->ExitExecution();
 		return;
 	}
 
@@ -3190,6 +3235,7 @@ void VMManager::Reset()
 	vu1Thread.WaitVU();
 	vu1Thread.Reset();
 	MTGS::WaitGS();
+	StopFMV();
 
 	const bool elf_was_changed = (s_current_crc != 0);
 	ClearELFInfo();
@@ -3228,10 +3274,6 @@ void VMManager::Reset()
 	GSPace::OnBoot();
 	AutoTune::OnSceneChanged();
 	Placement::OnSceneChanged();
-
-	// If we were paused, state won't be resetting, so don't flip back to running.
-	if (s_state.load(std::memory_order_acquire) == VMState::Resetting)
-		s_state.store(VMState::Running, std::memory_order_release);
 }
 
 bool SaveStateBase::vmFreeze()
@@ -3393,6 +3435,8 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 	PineDebug::Invalidate();
 	Host::OnSaveStateLoading(filename);
 
+	// The file may still be being written.
+	WaitForSaveStateFlush();
 	if (!SaveState_UnzipFromDisk(filename, error))
 		return false;
 
@@ -3581,18 +3625,14 @@ bool VMManager::LoadState(const char* filename, Error* error)
 		return false;
 	}
 
-	// TODO: Save the current state so we don't need to reset.
-	if (!DoLoadState(filename, error))
-	{
-		Reset();
-		return false;
-	}
-
-	return true;
+	return DoLoadState(filename, error);
 }
 
 bool VMManager::LoadStateFromSlot(s32 slot, bool backup, Error* error)
 {
+	// A slot that is being written has no file yet, or the one from before.
+	WaitForSaveStateFlush();
+
 	const std::string filename = GetCurrentSaveStateFileName(slot, backup);
 	if (filename.empty() || !FileSystem::FileExists(filename.c_str()))
 	{
@@ -4564,15 +4604,6 @@ void VMManager::ClampRuntimeConfigToAvailableCPUProviders()
 	}
 }
 
-namespace
-{
-	// Only the CPU thread touches this queue, including when it pumps host events at vsync.
-	bool s_inside_execution = false;
-	std::atomic<void (*)()> s_interrupt_execution{nullptr};
-	std::atomic_bool s_boundary_requested{false};
-	std::vector<std::function<void()>> s_after_execution;
-}
-
 void VMManager::RunAtExecutionBoundary(std::function<void()> task)
 {
 	Host::RunOnCPUThread([task = std::move(task)]() mutable {
@@ -4944,6 +4975,22 @@ void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)
 	}
 
 	Console.WriteLn("Updating CPU configuration...");
+
+	// The VU1 thread only starts programs, so when it is switched on the EE thread runs the one VU1 is in to its end. That
+	// is done with the old settings, which VU1's code and the cache file that new code goes to are for, and before
+	// ClearCPUExecutionCaches(), which drops both and VU1's place in the program.
+	const bool was_mtvu = old_config.Cpu.Recompiler.EnableVU1 && old_config.Speedhacks.vuThread;
+	if (!was_mtvu && THREAD_VU1)
+	{
+		const auto cpu = std::exchange(EmuConfig.Cpu, old_config.Cpu);
+		const auto speedhacks = std::exchange(EmuConfig.Speedhacks, old_config.Speedhacks);
+		const auto gamefixes = std::exchange(EmuConfig.Gamefixes, old_config.Gamefixes);
+		vu1Finish(false);
+		EmuConfig.Cpu = cpu;
+		EmuConfig.Speedhacks = speedhacks;
+		EmuConfig.Gamefixes = gamefixes;
+	}
+
 	FPControlRegister::SetCurrent(EmuConfig.Cpu.FPUFPCR);
 
 	// Before the code cache is thrown away below, so no emitted code and the
@@ -4953,7 +5000,8 @@ void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)
 	// The IOP thread mode may have changed with the rest.
 	IopThread::OnCpuConfigChanged();
 
-	vif1MtvuChanged(old_config.Cpu.Recompiler.EnableVU1 && old_config.Speedhacks.vuThread);
+	// Before ClearCPUExecutionCaches() too: the VU1 thread may still be in the code that goes there.
+	vif1MtvuChanged(was_mtvu);
 
 	// The VU program cache toggle (EnableVUProgramCache, and EnableVUAot, which
 	// turns the cache on) is picked up by the mVUreset that ClearCPUExecutionCaches
@@ -5212,7 +5260,11 @@ void VMManager::ReloadPatches(bool reload_files, bool reload_enabled_list, bool 
 
 	// Might change widescreen mode.
 	if (Patch::ReloadPatchAffectingOptions())
+	{
 		ApplyCoreSettings();
+		// The patch's deinterlace mode was in EmuConfig before that, so it saw no change to send to the GS thread.
+		MTGS::ApplySettings();
+	}
 }
 
 bool VMManager::IsEmulationOnlyMode()

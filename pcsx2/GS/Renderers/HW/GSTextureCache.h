@@ -23,10 +23,6 @@ struct Plan;
 
 class GSHwHack;
 
-// Only for debugging. Reads back every target to local memory after drawing, effectively
-// disabling caching between draws.
-//#define DISABLE_HW_TEXTURE_CACHE
-
 class GSTextureCache
 {
 public:
@@ -121,15 +117,8 @@ public:
 		/// Returns the rectangle relative to the texture base pointer that the region occupies.
 		GSVector4i GetRect(int tw, int th) const;
 
-		/// When TW/TH is less than the extents covered by the region ("fixed tex0"), returns the offset
-		/// which should be applied to any coordinates to relocate them to the actual region.
-		GSVector4i GetOffset(int tw, int th) const;
-
 		/// Reduces the range of texels relative to the specified mipmap level.
 		SourceRegion AdjustForMipmap(u32 level) const;
-
-		/// Adjusts the texture base pointer and block width relative to the region.
-		void AdjustTEX0(GIFRegTEX0* TEX0) const;
 
 		/// Creates a new source region based on the CLAMP register.
 		static SourceRegion Create(GIFRegTEX0 TEX0, GIFRegCLAMP CLAMP);
@@ -147,11 +136,11 @@ public:
 
 		HashCacheKey();
 
-		/// `raw_blocks` lets a paletted window (T8, T4, T8H, T4HL, T4HH) at least one block in each direction
-		/// be hashed from the bytes of its blocks in local memory instead of from the texels they unswizzle
-		/// to. Windows with the same raw bytes have the same texels, so it works as a cache key without an
-		/// unswizzle. It is not the texel hash that names texture pack files and upscaler results, so lookups
-		/// for those pass false.
+		/// `raw_blocks` lets a window of any format, at least one block in each direction, be keyed by the
+		/// identities of its blocks in local memory (GSBlockId) instead of by the texels they unswizzle to.
+		/// Windows with the same blocks, starting at the same place inside the first, have the same texels, so it
+		/// works as a cache key without an unswizzle. It is not the texel hash that names texture pack files and
+		/// upscaler results, so lookups for those pass false.
 		static HashCacheKey Create(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const u32* clut, const GSVector2i* lod, SourceRegion region, bool raw_blocks);
 
 		HashCacheKey WithRemovedCLUTHash() const;
@@ -204,8 +193,11 @@ public:
 		u64 missed_writers = 0; ///< Pages whose bytes changed between two sweeps with no mark in between.
 	};
 
-	/// A 64-bit hash for each 256-byte block of local memory, kept valid by the hash-dirty bitmap of
-	/// GSLocalMemory (see HashCacheKey::Create). Defined in the .cpp.
+	/// The block hash cache: a 64-bit hash for each 256-byte block of local memory. A window keyed by its blocks
+	/// (see HashCacheKey::Create) is keyed from these, unless its format shares its words with other data; then
+	/// its blocks are hashed every time. A block is hashed again only when its hash-dirty bit in GSLocalMemory is
+	/// set, so a window looked up last frame costs only the blocks written since. This relies on every writer of
+	/// local memory setting those marks, on every backend. Defined in the .cpp.
 	struct BlockHashCache;
 
 	/// What the block hash cache did, over every cache of the process.
@@ -213,7 +205,7 @@ public:
 	{
 		u64 levels = 0; ///< Texture levels keyed through the cache.
 		u64 blocks = 0; ///< Blocks of those levels.
-		u64 rehashed = 0; ///< Of those, how many had to be hashed (their hash-dirty bit was set), or were masked H-format blocks.
+		u64 rehashed = 0; ///< Of those, how many had to be hashed: their hash-dirty bit was set, or the format is an H or 24-bit one.
 	};
 
 	/// What -verify-block-hash found. Totals over every cache of the process.
@@ -222,9 +214,8 @@ public:
 		u64 levels = 0; ///< Levels whose cached block hashes were each compared with a fresh hash.
 		u64 blocks = 0; ///< Blocks compared.
 		u64 stale_blocks = 0; ///< Of those, how many cached hashes differed: a store into local memory that was not marked.
-		u64 lookups = 0; ///< Keys whose cached form was compared with the form without the cache.
-		u64 extra_misses = 0; ///< Lookups where two windows had one key without the cache and two with it: a hit lost.
-		u64 false_hits = 0; ///< Lookups where two windows had one key with the cache and two without it: a wrong texture.
+		u64 lookups = 0; ///< Keys made through the cache and compared with the key made without it.
+		u64 mismatches = 0; ///< Of those, how many differed.
 	};
 
 	class Surface : public GSAlignedClass<32>
@@ -522,7 +513,6 @@ public:
 
 		__fi bool CanPreload() const { return CanPreloadTextureSize(m_TEX0.TW, m_TEX0.TH); }
 		__fi bool IsFromTarget() const { return m_target; }
-		bool IsPaletteFormat() const;
 
 		__fi const SourceRegion& GetRegion() const { return m_region; }
 		__fi GSVector2i GetRegionSize() const { return m_region.GetSize(m_unscaled_size.x, m_unscaled_size.y); }
@@ -669,7 +659,7 @@ public:
 protected:
 	PaletteMap m_palette_map;
 	SourceMap m_src;
-	u64 m_source_memory_usage = 0;
+	u64 m_source_memory_usage = 0; ///< The textures the sources own, copies of a target's included, and the palettes.
 	HashCacheMap m_hash_cache;
 	u64 m_hash_cache_memory_usage = 0;
 	u64 m_hash_cache_replacement_memory_usage = 0;
@@ -691,7 +681,6 @@ protected:
 		u64 tex0[HASH_MEMO_MAX_LEVELS]; ///< Per level, the TEX0 bits the hash reads.
 		u32 levels; ///< Number of levels hashed. 0 in an empty entry.
 		bool raw_blocks; ///< The hash was allowed to read raw blocks (HashCacheKey::Create), which is a different hash.
-		bool block_hash_cache; ///< The raw levels were keyed through the block hash cache, which is another hash again.
 	};
 	struct HashMemo
 	{
@@ -707,12 +696,11 @@ protected:
 	/// The block hash cache of this texture cache, made at the first lookup that needs it.
 	std::unique_ptr<BlockHashCache> m_block_hash_cache;
 	BlockHashCache& SyncBlockHashCache(GSLocalMemory& mem);
-	static inline bool s_block_hash_cache_enabled = true;
 	static inline bool s_block_hash_verify = false;
 
 	TargetList m_dst[2];
 	FastList<TargetHeightElem> m_target_heights;
-	u64 m_target_memory_usage = 0;
+	u64 m_target_memory_usage = 0; ///< The textures the targets own.
 
 	/// True from a renderer reset until a display lookup first finds a target to present. While
 	/// it holds, nothing the hardware renderer has drawn has reached the screen yet, so a display
@@ -1039,22 +1027,10 @@ public:
 	/// writes `mem`, with no writer in flight.
 	void VerifyWriteStamps(const GSLocalMemory& mem);
 
-	/// The per-block hash cache. A paletted window keyed from the bytes of its blocks (see
-	/// HashCacheKey::Create) is keyed from a hash of each block's hash. A block is rehashed only when its
-	/// hash-dirty bit in GSLocalMemory is set, so a window looked up last frame costs only the blocks
-	/// written since. This relies on every writer of local memory setting those marks, on every backend.
-	///
-	/// On by default. Off (gsrunner -block-hash-cache off), a window is keyed by one hash of its raw blocks
-	/// with no cache. The two keys differ but group windows identically, so the setting changes no pixel
-	/// and no hit.
-	static void SetBlockHashCacheEnabled(bool enable) { s_block_hash_cache_enabled = enable; }
-	static bool IsBlockHashCacheEnabled() { return s_block_hash_cache_enabled; }
-
 	/// Verify mode for the block hash cache (pcsx2-gsrunner -verify-block-hash), off by default. While on,
 	/// every block of a level keyed through the cache is also hashed afresh and compared with the cached
-	/// hash, and the key is also made without the cache; the two forms must agree on which windows are
-	/// one. The memo of texture hashes is not consulted, so every lookup is checked. Neither changes what
-	/// the renderer does.
+	/// hash, and the key is also made without the cache and must be the same. The memo of texture hashes is
+	/// not consulted, so every lookup is checked. Neither changes what the renderer does.
 	static void SetBlockHashVerify(bool enable);
 	static bool IsBlockHashVerify() { return s_block_hash_verify; }
 	static BlockHashVerifyReport GetBlockHashVerifyReport();
@@ -1178,14 +1154,14 @@ public:
 	Source* LookupSourceForDraw(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, const GSVector4i& r,
 		const GSVector2i* lod, bool possible_shuffle, bool linear, const GIFRegFRAME& frame, bool req_color, bool req_alpha);
 
-	/// What the remembered lookups and invalidations did. Check mode (the tests and gsrunner set it) runs the full
+	/// What the remembered lookups and invalidations did. Check mode (only the tests set it) runs the full
 	/// lookup or invalidation wherever the remembered answer would have been taken, and counts every effect it had
 	/// that the remembered answer would have left out.
 	struct MemoStats
 	{
 		u64 lookups, hits;
-		u64 miss_gen, miss_key, miss_rect, miss_source, miss_list, miss_palette, miss_page;
-		u64 ivm_calls, ivm_skips, ivmt_calls, ivmt_skips;
+		u64 miss_rect, miss_page;
+		u64 ivm_skips, ivmt_skips;
 		u64 checked, pointer_diffs, moved_gen, moved_source, moved_targets, moved_held;
 		u64 ivm_checked, ivm_moved, ivmt_checked, ivmt_moved;
 	};
@@ -1287,6 +1263,9 @@ public:
 	/// When `src` shares `t`'s texture, it takes the texture for its own (no longer direct or shared), and the caller
 	/// must not recycle it with `t`. A source with a texture of its own keeps it. Returns whether the texture was taken.
 	static bool SourceTakesTargetTexture(Source* src, const Target* t);
+	/// Makes the texture `src` shares, which a target owned, the source's own (no longer direct or shared), and moves
+	/// its bytes from the targets' count to the sources'.
+	static void GiveTextureToSource(Source* src);
 
 	/// True when s is the draw-scoped temporary source that InvalidateTemporarySource() will delete.
 	bool IsTemporarySource(const Source* s) const { return s && s == m_temporary_source; }
@@ -1352,7 +1331,6 @@ public:
 
 	void AttachPaletteToSource(Source* s, u16 pal, bool need_gs_texture, bool update_alpha_minmax);
 	void AttachPaletteToSource(Source* s, GSTexture* gpu_clut);
-	SurfaceOffset ComputeSurfaceOffset(const GSOffset& off, const GSVector4i& r, const Target* t);
 	SurfaceOffset ComputeSurfaceOffset(const uint32_t bp, const uint32_t bw, const uint32_t psm, const GSVector4i& r, const Target* t);
 	SurfaceOffset ComputeSurfaceOffset(const SurfaceOffsetKey& sok);
 

@@ -40,6 +40,7 @@ add_pcsx2_test(recompiler_tests
 	iop_regalloc_pressure_tests.cpp
 	iop_multiblock_tests.cpp
 	iop_smc_tests.cpp
+	iop_smc_device_tests.cpp
 	iop_cop0_exception_tests.cpp
 	iop_irx_hle_tests.cpp
 	arm64_baseblocks_link_tests.cpp
@@ -256,7 +257,12 @@ add_pcsx2_test(recompiler_tests
 	vu_micro_guard_mask_console_tests.cpp
 	vu_micro_fmac_console_tests.cpp
 	vu_mul_deficit_tests.cpp
+	vm_reset_tests.cpp
 )
+
+# The reset tests open the GS thread with the null renderer, which loads its fonts from the source tree.
+set_source_files_properties(vm_reset_tests.cpp PROPERTIES COMPILE_DEFINITIONS
+	"ARMSX2_SOURCE_RESOURCES=\"${CMAKE_SOURCE_DIR}/bin/resources\"")
 
 if(ENABLE_PINE_DEBUGGER)
 	target_sources(recompiler_tests PRIVATE

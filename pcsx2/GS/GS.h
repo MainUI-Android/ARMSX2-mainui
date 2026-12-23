@@ -36,13 +36,6 @@ enum class GSVideoMode : u8
 	HDTV_1080I
 };
 
-enum class GSDisplayAlignment
-{
-	Center,
-	LeftOrTop,
-	RightOrBottom
-};
-
 struct GSAdapterInfo
 {
 	std::string name;
@@ -72,14 +65,10 @@ bool GSreopen(bool recreate_device, bool recreate_renderer, GSRendererType new_r
 	std::optional<const Pcsx2Config::GSOptions*> old_config);
 void GSreset(bool hardware_reset);
 void GSclose();
-void GSgifSoftReset(u32 mask);
 void GSwriteCSR(u32 csr);
 void GSInitAndReadFIFO(u8* mem, u32 size);
 void GSReadLocalMemoryUnsync(u8* mem, u32 qwc, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG);
 void GSgifTransfer(const u8* mem, u32 size);
-void GSgifTransfer1(u8* mem, u32 addr);
-void GSgifTransfer2(u8* mem, u32 size);
-void GSgifTransfer3(u8* mem, u32 size);
 /// A vsync packet: the registers of the next scanout are in place. GSFinishField() comes first, while those of the
 /// field before still are, and shows that field if it was not shown yet (GSFieldShow.h).
 void GSFinishField();
@@ -98,8 +87,8 @@ void GSPacketEnd();
 void GSPaceTransferEnd();
 void GSPaceRingEmpty();
 void GSResetPacing();
-// Manual frameskip (Android low-end devices): present 1 of every (frames+1)
-// VSyncs, skipping presentation of the rest. 0 disables. See GSRenderer::VSync.
+// Manual frameskip (low-end devices): present 1 of every (frames+1) fields that
+// duplicate skipping keeps. 0 disables. See GSRenderer::ShowField.
 void GSSetManualFrameSkip(u32 frames);
 u32 GSGetManualFrameSkip();
 // Max presented-FPS cap. Caps the DISPLAY frame rate without touching emulation
@@ -165,7 +154,6 @@ void GSStopGSDump(bool close_now = false);
 void GSPresentCurrentFrame();
 void GSThrottlePresentation();
 void GSGameChanged(const std::string& serial, u32 crc);
-void GSSetDisplayAlignment(GSDisplayAlignment alignment);
 void GSSetPortraitRenderTopAlign(bool enabled);
 /// Pixels kept clear at the top of a portrait window (display cutout / camera).
 void GSSetPortraitRenderTopInset(int pixels);

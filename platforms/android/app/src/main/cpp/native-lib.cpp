@@ -681,7 +681,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_initialize(JNIEnv *env, jclass clazz,
 
     // Bind the JNI-backed HTTP downloader's class + method IDs while we
     // still have a Java-thread env. Worker threads spawned from
-    // HTTPDownloaderAndroid::StartRequest don't have a class loader, so
+    // HTTPDownloaderThreaded::StartRequest don't have a class loader, so
     // FindClass would fail there — these globals must be cached up front.
     HTTPDownloaderAndroid::BindFromJNI(env);
 }
@@ -727,25 +727,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getGameTitle(JNIEnv *env, jclass clazz,
     // compute serial + CRC). Callers invoke getGameTitle off the UI thread.
     GameList::Entry temp_entry;
     const GameList::Entry *entry = GameList::GetEntryForPath(_szPath.c_str());
-    if (!entry || entry->crc == 0)
-    {
-        // ★ A disc image is identified THROUGH the global CDVD: GameList::GetIsoSerialAndCRC points
-        // it at the file, reads, and closes it. A running VM holds the CDVD lock for its whole life,
-        // and probing anyway closed the game's own disc under it. From the quick menu during a
-        // fast boot (the menu asks for the CRC, which is 0 until the game's ELF runs) that failed the
-        // boot's disc read at the BIOS hand-off, and the BIOS menu came up instead of the game.
-        // PCSX2's own callers (the game list refresh, IsoHasher) take this lock the same way. An
-        // ELF is read from its own file and never touches the CDVD.
-        const bool is_elf = VMManager::IsElfFileName(_szPath.c_str());
-        Error cdvd_error;
-        if (is_elf || cdvdLock(&cdvd_error))
-        {
-            if (GameList::PopulateEntryFromPath(_szPath, &temp_entry))
-                entry = &temp_entry;
-            if (!is_elf)
-                cdvdUnlock();
-        }
-    }
+    if ((!entry || entry->crc == 0) && GameList::IdentifyPath(_szPath, &temp_entry))
+        entry = &temp_entry;
     if (!entry)
         return env->NewStringUTF("");
 
@@ -2021,15 +2004,15 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setAspectRatio(JNIEnv *env, jclass clazz,
     // EmuConfig is the CPU thread's, and a commit queued before this may be reloading it there.
     Host::RunOnCPUThread([ratio]() {
         EmuConfig.GS.AspectRatio = static_cast<AspectRatioType>(ratio);
-        EmuConfig.CurrentAspectRatio = static_cast<AspectRatioType>(ratio);
+        UpdateCurrentAspectRatio();
     });
 }
 
 // FMV Aspect Ratio override — applied only while an FMV/MPEG is playing (Counters.cpp
 // swaps EmuConfig.CurrentAspectRatio to this on FMV state transitions, restoring the
 // generic AspectRatio when the FMV ends). 0 Off (use the generic aspect) · 1 Auto
-// 4:3/3:2 · 2 4:3 · 3 16:9 · 4 10:7 · 5 21:9 · 6 20:9 · 7 19.5:9. Mirrors setAspectRatio; updates EmuConfig.GS live
-// so the next FMV transition honours a change made mid-session.
+// 4:3/3:2 · 2 4:3 · 3 16:9 · 4 10:7 · 5 21:9 · 6 20:9 · 7 19.5:9. Mirrors setAspectRatio: a change made while a video
+// plays shows at once.
 extern "C"
 JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_setFmvAspectRatio(JNIEnv *env, jclass clazz,
@@ -2044,6 +2027,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setFmvAspectRatio(JNIEnv *env, jclass clazz
     // On the CPU thread, as in setAspectRatio.
     Host::RunOnCPUThread([ratio]() {
         EmuConfig.GS.FMVAspectRatioSwitch = static_cast<FMVAspectRatioSwitchType>(ratio);
+        UpdateCurrentAspectRatio();
     });
 }
 
@@ -2084,11 +2068,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_speedhackLimitermode(JNIEnv *env, jclass cl
 extern "C"
 JNIEXPORT jboolean JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_toggleTextureDumping(JNIEnv *env, jclass clazz) {
-    // Runtime toggle of texture dumping — mirrors PCSX2's built-in
-    // "ToggleTextureDumping" hotkey (GS.cpp). Lets users flip dumping off during
-    // FMVs so prerendered cutscenes don't spew thousands of dumped frames.
-    // Runtime-only (not persisted), matching the upstream hotkey. Returns the
-    // new state so the UI can show ON/OFF.
+    // The texture dumping hotkey. Lets users flip dumping off during FMVs so prerendered cutscenes
+    // don't spew thousands of dumped frames. Returns the new state so the UI can show ON/OFF.
     if (!VMManager::HasValidVM())
         return JNI_FALSE;
     // Read-modify-write of EmuConfig plus a ring push: has to happen as one step on the CPU
@@ -2096,12 +2077,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_toggleTextureDumping(JNIEnv *env, jclass cl
     // here — the CPU thread drains its queue every vsync while running and every 16 ms while
     // paused — and this is a deliberate button press, not an ANR-deadline callback.
     bool newval = false;
-    Host::RunOnCPUThread([&newval]() {
-        newval = !EmuConfig.GS.DumpReplaceableTextures;
-        EmuConfig.GS.DumpReplaceableTextures = newval;
-        if (MTGS::IsOpen())
-            MTGS::ApplySettings();
-    }, /*block=*/true);
+    Host::RunOnCPUThread([&newval]() { newval = VMManager::ToggleTextureDumping(); }, /*block=*/true);
     return newval ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -2219,9 +2195,9 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_setFrameSkip(JNIEnv *env, jclass clazz,
                                                   jint p_skip) {
-    // Manual frameskip for low-end devices: present 1 of every (skip+1) frames.
-    // Applied live on the GS thread via GSRenderer::VSync; emulation still runs
-    // every frame (this is a present/GPU-side skip, not an emulation skip).
+    // Manual frameskip for low-end devices: present 1 of every (skip+1) fields that
+    // duplicate skipping keeps. Applied live on the GS thread in GSRenderer::ShowField;
+    // emulation still runs every frame (this is a present/GPU-side skip, not an emulation skip).
     const u32 skip = static_cast<u32>(std::clamp(static_cast<int>(p_skip), 0, 5));
     GSSetManualFrameSkip(skip);
     Console.WriteLnFmt("@@ANDROID_FRAMESKIP@@ frames={}", skip);
@@ -2642,12 +2618,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_reloadTextureReplacements(JNIEnv *env, jcla
     // TextureManagerViewModel calls this off the UI thread's viewModelScope, never the CPU
     // thread, so it must marshal; see Host::RunOnGSThread. Return value only reports that the
     // reload was queued (it always was, asynchronously, even before this change).
-    Host::RunOnGSThread([]() {
-        if (!g_gs_renderer)
-            return;
-        GSTextureReplacements::ReloadReplacementMap();
-        g_gs_renderer->PurgeTextureCache(true, false, true);
-    });
+    Host::RunOnGSThread(&GSTextureReplacements::ReloadPack);
     return JNI_TRUE;
 }
 
@@ -2772,13 +2743,8 @@ static std::vector<std::string> jStringArrayToVector(JNIEnv* env, jobjectArray a
 // ones (exact per-game state without disturbing other games), and Save so it
 // persists across reset/relaunch. Call reloadPatches() afterward to apply.
 
-// Per-game settings INI for the running game, or empty when there's no VM / no CRC
-// (Patch Manager opened from the library). Path computation is kept identical to
-// gameIniBeginWrite's so BOTH halves of the game layer — the EmuCore overrides and the
-// patch/cheat enable lists — land in the SAME file.
-// The game INI for a serial, without a running VM. Same glob as gameIniBeginWriteForSerial:
-// a serial normally has exactly one CRC-keyed file. Empty when there is none, which is the
-// signal to fall back to the base layer.
+// The game INI for a serial whose CRC is not known. Same glob as gameIniBeginWriteForSerial:
+// a serial normally has exactly one CRC-keyed file. Empty when there is none.
 static std::string AndroidGameSettingsPathForSerial(const std::string& serial) {
     if (serial.empty())
         return {};
@@ -2791,33 +2757,70 @@ static std::string AndroidGameSettingsPathForSerial(const std::string& serial) {
     return results.front().FileName;
 }
 
-static std::string AndroidGameSettingsPath() {
-    if (!VMManager::HasValidVM())
-        return {};
-    u32 crc = VMManager::GetDiscCRC();
-    if (crc == 0)
-        crc = VMManager::GetCurrentCRC();
-    if (crc == 0)
-        return {};
-    return VMManager::GetGameSettingsPath(VMManager::GetDiscSerial(), crc);
+// The file with a game's "Enable" lists: the running game's when it is the one named or none is, else the
+// named game's, which may not exist yet. Empty when the game or its CRC is not known. [running] says which
+// of the first two it is. The names are those VMManager::UpdateGameSettingsLayer reads.
+static std::string AndroidEnableListPath(const std::string& serial, const std::string& crc, bool* running) {
+    const std::string disc_serial = VMManager::GetDiscSerial();
+    const u32 disc_crc = VMManager::GetDiscCRC();
+    *running = VMManager::HasValidVM() && (serial.empty() || serial == disc_serial) &&
+        (disc_crc != 0 || (Arcade::IsActive() && !disc_serial.empty()));
+    if (*running)
+        return VMManager::FindGameSettingsPath(VMManager::GetSerialForGameSettings(), disc_crc);
+    // Every arcade game has CRC 0. On a disc it means that the CRC is not known.
+    const u32 game_crc = StringUtil::FromChars<u32>(crc, 16).value_or(0);
+    if (game_crc != 0 || Arcade::IsGameId(serial))
+        return VMManager::FindGameSettingsPath(serial, game_crc);
+    return AndroidGameSettingsPathForSerial(serial);
+}
+
+// The names in a game's "Enable" or "Disable" list, read as Patch::ReloadEnabledLists does: the game's own
+// list, else the base layer's.
+extern "C"
+JNIEXPORT jobjectArray JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_getPatchNames(
+    JNIEnv* env, jclass, jboolean cheats, jboolean disabled, jstring p_serial, jstring p_crc) {
+    const char* section = (cheats == JNI_TRUE) ? "Cheats" : "Patches";
+    const char* key = (disabled == JNI_TRUE) ? "Disable" : "Enable";
+    std::vector<std::string> names;
+    {
+        bool running;
+        const std::string path = AndroidEnableListPath(GetJavaString(env, p_serial), GetJavaString(env, p_crc), &running);
+        auto lock = Host::GetSettingsLock();
+        if (!path.empty()) {
+            INISettingsInterface ini(path);
+            if (ini.Load())
+                names = ini.GetStringList(section, key);
+        }
+        if (names.empty()) {
+            if (SettingsInterface* base = Host::Internal::GetBaseSettingsLayer())
+                names = base->GetStringList(section, key);
+        }
+    }
+
+    const jclass string_class = env->FindClass("java/lang/String");
+    jobjectArray array = env->NewObjectArray(static_cast<jsize>(names.size()), string_class, nullptr);
+    if (!array)
+        return nullptr;
+    for (jsize i = 0; i < static_cast<jsize>(names.size()); i++) {
+        jstring name = env->NewStringUTF(names[i].c_str());
+        env->SetObjectArrayElement(array, i, name);
+        env->DeleteLocalRef(name);
+    }
+    return array;
 }
 
 extern "C"
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_setEnabledPatches(
     JNIEnv* env, jclass, jboolean cheats, jobjectArray allNames, jobjectArray enabledNames,
-    jstring p_serial) {
+    jobjectArray disabledNames, jstring p_serial, jstring p_crc) {
     const std::vector<std::string> all = jStringArrayToVector(env, allNames);
     const std::vector<std::string> enabled = jStringArrayToVector(env, enabledNames);
+    const std::vector<std::string> disabled = jStringArrayToVector(env, disabledNames);
     const char* section = (cheats == JNI_TRUE) ? "Cheats" : "Patches";
-
-    std::string serial;
-    if (p_serial) {
-        if (const char* sc = env->GetStringUTFChars(p_serial, nullptr)) {
-            serial = sc;
-            env->ReleaseStringUTFChars(p_serial, sc);
-        }
-    }
+    const std::string serial = GetJavaString(env, p_serial);
+    const std::string crc = GetJavaString(env, p_crc);
 
     auto lock = Host::GetSettingsLock();
 
@@ -2836,71 +2839,70 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setEnabledPatches(
     // patch loader never sees it. That is "I enabled HostFS and it is still off" (JustVibin247),
     // and it is why the mod's loader stayed disabled through several attempts to switch it on.
     //
-    // The serial comes from the caller because there is no VM to ask. When no INI exists for it
-    // yet the base layer is still the right target, which is what the fall-through below does.
-    std::string game_ini = AndroidGameSettingsPath();
-    if (game_ini.empty())
-        game_ini = AndroidGameSettingsPathForSerial(serial);
+    // The serial and CRC come from the caller because there is no VM to ask, or another game is
+    // running. The file is made if it does not exist, unless there is nothing to switch on.
+    bool running;
+    const std::string game_ini = AndroidEnableListPath(serial, crc, &running);
     if (!game_ini.empty()) {
         // Load-then-modify: this file ALSO carries the EmuCore per-game overrides written
         // by gameIniCommitWrite, so it must never be regenerated from scratch here.
         INISettingsInterface gsi_file(game_ini);
         if (!gsi_file.LoadForEdit()) {
             Console.ErrorFmt("@@ANDROID_PNACH@@ refusing to rewrite {}", game_ini);
-            return;
+            return JNI_FALSE;
         }
-        for (const auto& n : all)
-            gsi_file.RemoveFromStringList(section, "Enable", n.c_str());
-        for (const auto& n : enabled)
-            gsi_file.AddToStringList(section, "Enable", n.c_str());
+        const auto store = [&](SettingsInterface& si) {
+            for (const auto& n : all) {
+                si.RemoveFromStringList(section, "Enable", n.c_str());
+                si.RemoveFromStringList(section, "Disable", n.c_str());
+            }
+            for (const auto& n : enabled)
+                si.AddToStringList(section, "Enable", n.c_str());
+            for (const auto& n : disabled)
+                si.AddToStringList(section, "Disable", n.c_str());
+        };
+        store(gsi_file);
         Error error;
-        if (!gsi_file.Save(&error)) {
+        if ((!enabled.empty() || !disabled.empty() || FileSystem::FileExists(game_ini.c_str())) && !gsi_file.Save(&error)) {
             Console.ErrorFmt("@@ANDROID_PNACH@@ game ini save failed: {}", error.GetDescription());
-            return;
+            return JNI_FALSE;
         }
 
         // Mirror into the live in-memory game layer so the next ReloadEnabledLists sees the
         // change without re-reading the file. Null when the game booted without an INI —
-        // flag that so reloadPatches installs the layer.
-        if (SettingsInterface* gsi = Host::Internal::GetGameSettingsLayer()) {
-            for (const auto& n : all)
-                gsi->RemoveFromStringList(section, "Enable", n.c_str());
-            for (const auto& n : enabled)
-                gsi->AddToStringList(section, "Enable", n.c_str());
-        } else {
+        // flag that so reloadPatches installs the layer. Another game's names stay out of it.
+        if (SettingsInterface* gsi = running ? Host::Internal::GetGameSettingsLayer() : nullptr) {
+            store(*gsi);
+        } else if (running) {
             s_game_layer_needs_install.store(true, std::memory_order_release);
         }
 
-        // Migration + fall-through guard in one. GetStringList falls through to LAYER_BASE
-        // when the game layer's list is EMPTY, so a user who disables every cheat for game
-        // B would see game A's global names reappear. Dropping these names from the base
-        // list retires the legacy global state and closes that hole.
-        if (SettingsInterface* base = Host::Internal::GetBaseSettingsLayer()) {
+        // GetStringList falls through to LAYER_BASE when the game layer's list is EMPTY, so with every cheat
+        // of this game off, names from the base list would come back on. Otherwise that list is hidden, and
+        // its names may still be another game's.
+        SettingsInterface* base = gsi_file.GetStringList(section, "Enable").empty() ?
+            Host::Internal::GetBaseSettingsLayer() : nullptr;
+        if (base) {
             bool changed = false;
             for (const auto& n : all)
                 changed |= base->RemoveFromStringList(section, "Enable", n.c_str());
             if (changed)
                 base->Save();
         }
-        return;
+        return JNI_TRUE;
     }
 
-    // No VM / no CRC (Patch Manager opened from the library): base layer, which is what the
-    // pre-boot browser has always targeted.
-    //
-    // KNOWN LIMITATION: the base list is matched BY NAME against every game, so a name enabled
-    // here arms the identically-named group in any bundled pnach. Tolerable only because it now
-    // takes a deliberate toggle to get here — the bulk auto-sync that used to fill this list just
-    // by opening the Patch Manager is gone (see PatchManagerViewModel.refresh). Scoping this to
-    // the pnach's own serial+CRC is the real fix and wants a serial/CRC parameter.
+    // The base list is matched BY NAME against every game, so a name added here would arm the
+    // identically-named group in any of them. Names are only taken out.
+    if (!enabled.empty() || !disabled.empty())
+        return JNI_FALSE;
     SettingsInterface* si = Host::Internal::GetBaseSettingsLayer();
     if (!si)
-        return;
+        return JNI_FALSE;
     for (const auto& n : all)
         si->RemoveFromStringList(section, "Enable", n.c_str());
-    for (const auto& n : enabled)
-        si->AddToStringList(section, "Enable", n.c_str());
     si->Save();
+    return JNI_TRUE;
 }
 
 // ---- USB lightgun (GunCon 2) ---------------------------------------------------------------
@@ -3776,8 +3778,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getArcadeBiosNeed(JNIEnv* env, jclass, jstr
 //
 // ★ PER-GAME INIs MUST BE INCLUDED. The first version cleared only the base layer, on the
 // assumption that a per-game list could only come from an explicit toggle. That was wrong: the old
-// sync wrote to the GAME layer whenever a VM was running (see setEnabledPatches above, which takes
-// the game-ini path as soon as AndroidGameSettingsPath() is non-empty). And because
+// sync wrote to the GAME layer whenever a VM was running (see setEnabledPatches above). And because
 // LayeredSettingsInterface::GetStringList returns the FIRST NON-EMPTY layer with the game layer
 // ahead of base, a stale per-game entry SHADOWS the cleaned base list entirely — which is exactly
 // how "GOW2 reports 1 game patch active with every patch setting off" survived the base-only purge.
@@ -4168,7 +4169,7 @@ void Host::BeginPresentFrame() {
         const u32 last_uploads = s_total_uploads;
 
         static constexpr auto update_stat = [](GSPerfMon::counter_t counter, u64& dst, double& last) {
-            // perfmon resets every 30 frames to zero
+            // The counters only go back to zero when the GS is reopened.
             const double val = g_perfmon.GetCounter(counter);
             dst += static_cast<u64>((val < last) ? val : (val - last));
             last = val;
@@ -4834,9 +4835,9 @@ Java_kr_co_iefriends_pcsx2_NativeApp_flushShaderCache(JNIEnv *env, jclass clazz)
     //
     // This only asks the shader cache's background writer to save now rather than at its next pass;
     // the serialisation and the write happen on that thread, never on the UI or GS thread. The request
-    // is still posted to the GS thread, through the CPU thread (MTGS::RunOnGSThread writes the EE-owned
-    // MTGS ring and must not be posted from the UI thread), because the GS thread owns the cache's
-    // lifetime: from here it could be destroyed underneath us.
+    // is still posted to the GS thread, through the CPU thread (the only one that may write the MTGS
+    // ring), because the GS thread owns the cache's lifetime: from here it could be destroyed
+    // underneath us.
     //
     // Fire-and-forget: the UI thread never waits (onPause is on a deadline). Rate-limited only against a
     // burst of lifecycle events: a save writes nothing when nothing changed since the last one, and a
@@ -4889,7 +4890,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_shutdown(JNIEnv *env, jclass clazz) {
     Console.WriteLn("@@STOP_LATCH_SET@@ val=%d",
         s_stop_requested.load(std::memory_order_acquire) ? 1 : 0);
 
-    if (VMManager::GetState() != VMState::Stopping)
+    // Not for a VM that is ending by itself: it can have finished since the check above.
+    if (VMManager::HasValidVM())
         VMManager::SetState(VMState::Stopping);
     if (!s_execute_exit.load(std::memory_order_acquire) && Cpu)
         Cpu->ExitExecution();
@@ -4931,6 +4933,15 @@ JNIEXPORT jboolean JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_hasActiveVM(JNIEnv *env, jclass clazz) {
     const VMState state = VMManager::GetState();
     return (state >= VMState::Running && state <= VMState::Stopping);
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_getVMState(JNIEnv *env, jclass clazz) {
+    // CoreState in ExitAutosave.kt has the same order.
+    static_assert(static_cast<int>(VMState::Running) == 2 && static_cast<int>(VMState::Paused) == 3 &&
+        static_cast<int>(VMState::Stopping) == 4);
+    return static_cast<jint>(VMManager::GetState());
 }
 
 
@@ -5007,13 +5018,12 @@ Java_kr_co_iefriends_pcsx2_NativeApp_saveStateToSlot(JNIEnv *env, jclass clazz, 
     if (!pause_guard.parked())
         return fail("cpu_thread_not_parked");
     // Parking stops the EE, but it does not make THIS thread the CPU thread — and a save is not
-    // merely a read of VM state. SaveState_DownloadState freezes the GS through MTGS::Freeze, and
-    // the screenshot goes through MTGS::RunOnGSThread; both push to the MTGS ring, whose write
-    // position is single-producer and owned by the CPU thread. Pushing from JNI races whatever the
-    // CPU thread posts from its own paused idle loop, which keeps calling
-    // Host::PumpMessagesOnCPUThread() every 16 ms — a live GS-settings apply or a window resize
-    // queued from the UI lands there and pushes to the same ring. RunOnGSThread asserts exactly
-    // this, which is how it surfaced: an assert-enabled build aborts on the screenshot every time.
+    // merely a read of VM state. SaveState_DownloadState freezes the GS through MTGS::Freeze, which
+    // pushes to the MTGS ring, whose write position is single-producer and owned by the CPU thread.
+    // Pushing from JNI races whatever the CPU thread posts from its own paused idle loop, which keeps
+    // calling Host::PumpMessagesOnCPUThread() every 16 ms — a live GS-settings apply or a window
+    // resize queued from the UI lands there and pushes to the same ring. The freeze and the
+    // screenshot then wait with MTGS::WaitGS, which asserts the CPU thread in a development build.
     //
     // So marshal, the way commitSettings and changeDisc above already do. The park stays: it stops
     // the EE for the inline zip (zip_on_thread=false) and holds the audio pause the picker is built
@@ -5125,8 +5135,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_loadStateFromSlot(JNIEnv *env, jclass clazz
         return fail("cpu_thread_not_parked");
     // Marshalled for the same reason as saveStateToSlot: a load pushes to the single-producer MTGS
     // ring (MTGS::Freeze) and resets the recompiler code caches, both of which belong to the CPU
-    // thread. No assert fires on this one only because Freeze pushes its packet directly instead of
-    // going through RunOnGSThread — the violation is identical, it is just unpoliced.
+    // thread.
     //
     // A normal LoadState does not present (only the input-recording path does), so the restored
     // frame isn't shown until the game draws its next frame. When the game is already running
@@ -5323,6 +5332,36 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getSaveStateImage(JNIEnv *env, jclass clazz
     return result;
 }
 
+// name, text, name, text, ... as bytes: a pnach is not always valid UTF-8, which NewStringUTF needs.
+extern "C"
+JNIEXPORT jobjectArray JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_getBundledPnachFiles(JNIEnv *env, jclass, jstring p_prefix) {
+    const std::vector<std::pair<std::string, std::string>> files =
+        Patch::GetBundledPnachFiles(GetJavaString(env, p_prefix));
+
+    const jclass bytes_class = env->FindClass("[B");
+    jobjectArray result = env->NewObjectArray(static_cast<jsize>(files.size() * 2), bytes_class, nullptr);
+    if (!result)
+        return nullptr;
+
+    jsize index = 0;
+    const auto add = [&](const std::string& s) {
+        const jsize length = static_cast<jsize>(s.size());
+        jbyteArray bytes = env->NewByteArray(length);
+        if (!bytes)
+            return false;
+        env->SetByteArrayRegion(bytes, 0, length, reinterpret_cast<const jbyte*>(s.data()));
+        env->SetObjectArrayElement(result, index++, bytes);
+        env->DeleteLocalRef(bytes);
+        return true;
+    };
+    for (const auto& [name, text] : files) {
+        if (!add(name) || !add(text))
+            return nullptr;
+    }
+    return result;
+}
+
 // =====================  Autosave-on-exit slot  =====================
 // Backed by VMManager::SAVESTATE_SLOT_AUTOSAVE (s32 sentinel = -2),
 // stored as `{serial} (CRC).autosave.p2s`. Lets "Save State And Exit"
@@ -5443,6 +5482,12 @@ Java_kr_co_iefriends_pcsx2_NativeApp_saveAutosaveState(JNIEnv *env, jclass clazz
     if (rotated)
         FinishAutosaveRotation(newest, keep, saved);
     return saved;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_isReplayingDump(JNIEnv *env, jclass clazz) {
+    return GSDumpReplayer::IsReplayingDump();
 }
 
 extern "C"
@@ -5819,12 +5864,10 @@ void Host::RunOnCPUThread(std::function<void()> function, bool block /* = false 
     wait_cv.wait(wait_lock, [&]() { return done; });
 }
 
-// Post to the GS thread from anywhere. Mirrors pcsx2-qt's implementation (QtHost.cpp) — the
-// MTGS ring is single-producer and s_WritePos belongs to the CPU thread, so a UI-thread caller
-// must hop to the CPU thread FIRST and let it push the packet. Our JNI entry points run on the
-// Android UI thread and on Dispatchers.IO, so this is the only correct way for them to reach the
-// GS thread; calling MTGS::RunOnGSThread() directly from JNI is the bug this replaces (and now
-// trips a dev assert inside MTGS::RunOnGSThread).
+// Post to the GS thread from anywhere. The MTGS ring is single-producer and s_WritePos belongs to
+// the CPU thread, so the call hops to the CPU thread first, which pushes the packet. Our JNI entry
+// points run on the Android UI thread and on Dispatchers.IO. MTGS::RunOnGSThread() makes the same
+// hop for a caller on another thread; this one queues for the CPU thread's callers too.
 //
 // Fire-and-forget: the CPU thread drains its queue every vsync via PollInputOnCPUThread(), and
 // while paused via the run loop's 16 ms tick. We deliberately never block the UI thread here —
@@ -6702,37 +6745,39 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getHostfsDir(JNIEnv* env, jclass) {
  * reads through the global CDVD rather than taking a handle. REFUSES to run while a VM is alive:
  * that would yank the disc out from under a running game.
  *
- * Returns the number of files written, or -1 on failure. Flat copy of the root directory, which
- * is the layout the method wants -- these discs keep their data files at the top level.
+ * Returns the number of files written and the number that could not be, or null when the disc could
+ * not be read at all. A directory that could not be listed counts as one missing file.
  */
-extern "C" JNIEXPORT jint JNICALL
+extern "C" JNIEXPORT jintArray JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_extractIsoToHostfs(JNIEnv* env, jclass, jstring p_iso, jstring p_subdir) {
     if (!p_iso || !p_subdir)
-        return -1;
+        return nullptr;
     if (VMManager::HasValidVM()) {
         Console.Error("extractIsoToHostfs: refusing while a VM is running");
-        return -1;
+        return nullptr;
     }
     const std::string iso_path = GetJavaString(env, p_iso);
     const std::string subdir = GetJavaString(env, p_subdir);
     if (iso_path.empty() || subdir.empty())
-        return -1;
+        return nullptr;
 
     const std::string dest = Path::Combine(Path::Combine(EmuFolders::DataRoot, "hostfs"), subdir);
     if (!FileSystem::CreateDirectoryPath(dest.c_str(), true)) {
         Console.Error("extractIsoToHostfs: cannot create '%s'", dest.c_str());
-        return -1;
+        return nullptr;
     }
 
     Error error;
-    if (!cdvdLock(&error)) {
+    if (!cdvdLock(&error, CDVD_LOCK_WAIT)) {
         Console.Error("extractIsoToHostfs: cdvdLock failed");
-        return -1;
+        return nullptr;
     }
     CDVDsys_SetFile(CDVD_SourceType::Iso, iso_path);
     CDVDsys_ChangeSource(CDVD_SourceType::Iso);
 
-    int written = -1;
+    bool readable = false;
+    jint written = 0;
+    jint missing = 0;
     if (!DoCDVDopen(&error)) {
         Console.Error("extractIsoToHostfs: cannot open '%s'", iso_path.c_str());
     } else {
@@ -6740,12 +6785,13 @@ Java_kr_co_iefriends_pcsx2_NativeApp_extractIsoToHostfs(JNIEnv* env, jclass, jst
         if (!iso.Open(&error)) {
             Console.Error("extractIsoToHostfs: not a readable ISO filesystem");
         } else {
-            written = 0;
+            readable = true;
             // Recursive: GetFilesInDirectory returns subdirectories alongside files, and a PS2
             // disc keeps plenty below the root (Outbreak has /PROG and /NTGUI2). A flat copy of
             // the root silently produced a folder missing most of the game.
             std::function<void(const std::string&)> copy_dir = [&](const std::string& dir) {
-                for (const std::string& name : iso.GetFilesInDirectory(dir, &error)) {
+                Error list_error;
+                for (const std::string& name : iso.GetFilesInDirectory(dir, &list_error)) {
                     // Discs list files as NAME;1 -- the ISO9660 version suffix. Strip it, or every
                     // filename the game asks for by name misses.
                     const std::string clean(IsoReader::RemoveVersionIdentifierFromPath(name));
@@ -6764,12 +6810,14 @@ Java_kr_co_iefriends_pcsx2_NativeApp_extractIsoToHostfs(JNIEnv* env, jclass, jst
                     const std::optional<IsoReader::ISODirectoryEntry> de = iso.LocateFile(name, &error);
                     if (!de.has_value()) {
                         Console.Error("extractIsoToHostfs: cannot locate '%s'", name.c_str());
+                        missing++;
                         continue;
                     }
 
                     auto fp = FileSystem::OpenManagedCFile(out.c_str(), "wb", &error);
                     if (!fp) {
                         Console.Error("extractIsoToHostfs: failed opening '%s'", out.c_str());
+                        missing++;
                         continue;
                     }
 
@@ -6794,6 +6842,11 @@ Java_kr_co_iefriends_pcsx2_NativeApp_extractIsoToHostfs(JNIEnv* env, jclass, jst
                         remaining -= chunk;
                         lsn++;
                     }
+                    // The last of a file is written here, and fails when the storage is full.
+                    if (std::fflush(fp.get()) != 0 && ok) {
+                        Console.Error("extractIsoToHostfs: failed writing '%s'", out.c_str());
+                        ok = false;
+                    }
                     // Push this file out and drop it from the page cache before moving on.
                     //
                     // Without this the whole extraction -- several GB for a DVD -- accumulates as
@@ -6806,7 +6859,6 @@ Java_kr_co_iefriends_pcsx2_NativeApp_extractIsoToHostfs(JNIEnv* env, jclass, jst
                     //
                     // fsync before FADV_DONTNEED because the advice is a no-op on pages that are
                     // still dirty -- dropping has to happen after they are clean.
-                    std::fflush(fp.get());
                     const int out_fd = fileno(fp.get());
                     if (out_fd >= 0) {
                         fsync(out_fd);
@@ -6815,20 +6867,33 @@ Java_kr_co_iefriends_pcsx2_NativeApp_extractIsoToHostfs(JNIEnv* env, jclass, jst
                     fp.reset();
                     if (!ok) {
                         FileSystem::DeleteFilePath(out.c_str());
+                        missing++;
                         continue;
                     }
                     written++;
                 }
+                if (list_error.IsValid()) {
+                    Console.ErrorFmt("extractIsoToHostfs: files of directory '{}' are missing: {}", dir, list_error.GetDescription());
+                    missing++;
+                }
             };
             copy_dir(std::string());
-            Console.WriteLnFmt("extractIsoToHostfs: wrote {} file(s) to {}", written, dest);
+            Console.WriteLnFmt("extractIsoToHostfs: wrote {} file(s) to {}, {} missing", written, dest, missing);
         }
         DoCDVDclose();
     }
-    cdvdUnlock();
-    // Leave CDVD pointing at nothing, so a later boot cannot inherit this ISO by accident.
+    // Leave CDVD pointing at nothing, so a later boot cannot inherit this ISO by accident. Before the
+    // unlock: a boot that waits for the lock opens its own disc as soon as it is free.
     CDVDsys_ChangeSource(CDVD_SourceType::NoDisc);
-    return written;
+    cdvdUnlock();
+    if (!readable)
+        return nullptr;
+
+    const jint counts[] = {written, missing};
+    const jintArray ret = env->NewIntArray(2);
+    if (ret)
+        env->SetIntArrayRegion(ret, 0, 2, counts);
+    return ret;
 }
 
 /**
